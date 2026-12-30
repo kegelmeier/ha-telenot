@@ -86,6 +86,10 @@ MAX_BACKOFF = 300
 RECONNECT_DELAY = 1.0
 RECONNECT_GRACE = 60.0
 ARMING_TIMEOUT = 120
+# Many panels blank the remote keypad while externally armed (VdS): every LED, Betrieb
+# included, goes out. A keypad that stays dark this long counts as armed away; shorter
+# all-dark frames (seen for ~0.1 s now and then) are ignored.
+DARK_DELAY = 2.0
 # message list reader: scroll the keypad's open-detector list (DOWN key) when the
 # "ready" LEDs go out, and again every MESSAGES_INTERVAL while something stays open
 READ_DELAY = 3.0
@@ -230,6 +234,9 @@ class TelenotCoordinator(DataUpdateCoordinator[PanelState]):
         self._read_unsub: CALLBACK_TYPE | None = None
         self._read_task: asyncio.Task[None] | None = None
         self._last_user_key = 0.0
+        # monotonic time the keypad went dark (all LEDs out), None while anything is lit
+        self._dark_since: float | None = None
+        self._dark_unsub: CALLBACK_TYPE | None = None
         # last complete state, shown while a dropped session is being re-established
         self._held_state: PanelState | None = None
         self._grace_unsub: CALLBACK_TYPE | None = None
@@ -283,6 +290,7 @@ class TelenotCoordinator(DataUpdateCoordinator[PanelState]):
         if self._arming_unsub is not None:
             self._arming_unsub()
             self._arming_unsub = None
+        self._cancel_dark()
         self._end_grace()
         if self._labels_task is not None:
             self._labels_task.cancel()
@@ -510,6 +518,7 @@ class TelenotCoordinator(DataUpdateCoordinator[PanelState]):
             self._hold_state()
         elif self._held_state is not None and self.client.state.complete:
             self._end_grace()
+        self._track_dark()
         text = " ".join(self.client.state.display)
         if _AWAY.search(text):
             self._set_latched(AlarmControlPanelState.ARMED_AWAY)
@@ -576,6 +585,7 @@ class TelenotCoordinator(DataUpdateCoordinator[PanelState]):
             "Telenot panel still not reachable %.0f s after the session ended", RECONNECT_GRACE
         )
         self._end_grace()
+        self._track_dark()
         if not self.client.state.complete:
             self._last_state = None
             self._last_fault = None
@@ -815,11 +825,56 @@ class TelenotCoordinator(DataUpdateCoordinator[PanelState]):
             return bool(pattern.search(" ".join(self.state.display)))
         return bool(self._indicator(source))
 
+    @staticmethod
+    def _is_dark(state: PanelState) -> bool:
+        """Every keypad LED out, Betrieb included: what a blanked keypad sends."""
+        if not (state.connected and state.complete):
+            return False
+        leds = [state.operation, state.alarm, state.fault, state.walk_test, *state.free_leds]
+        return not any(led.active for led in leds)
+
+    @property
+    def keypad_dark(self) -> bool:
+        """The keypad has been dark for at least DARK_DELAY seconds."""
+        return self._dark_since is not None and time.monotonic() - self._dark_since >= DARK_DELAY
+
+    @callback
+    def _track_dark(self) -> None:
+        state = self.client.state
+        if self._held_state is not None and not (state.connected and state.complete):
+            return  # reconnecting: keep judging by the held-over keypad
+        if not self._is_dark(state):
+            self._dark_since = None
+            self._cancel_dark()
+            return
+        if self._dark_since is None:
+            self._dark_since = time.monotonic()
+            self._dark_unsub = self.hass.loop.call_later(DARK_DELAY, self._dark_elapsed).cancel
+
+    @callback
+    def _dark_elapsed(self) -> None:
+        self._dark_unsub = None
+        if self._dark_since is None:
+            return
+        _LOGGER.debug("Keypad dark for %.0f s: treating the panel as armed away", DARK_DELAY)
+        self._set_latched(AlarmControlPanelState.ARMED_AWAY)
+        if self.arming_target == AlarmControlPanelState.ARMED_AWAY:
+            self.arming_target = None
+        self._track_events()
+        self.async_set_updated_data(self.client.state)
+
+    def _cancel_dark(self) -> None:
+        if self._dark_unsub is not None:
+            self._dark_unsub()
+            self._dark_unsub = None
+
     def alarm_state(self) -> AlarmControlPanelState:
         """Map keypad indicators to an alarm control panel state."""
         if self.state.alarm.active:
             return AlarmControlPanelState.TRIGGERED
         if self._is_armed(CONF_ARMED_AWAY_SOURCE):
+            return AlarmControlPanelState.ARMED_AWAY
+        if self.keypad_dark and self.options[CONF_ARMED_AWAY_SOURCE] != SOURCE_NONE:
             return AlarmControlPanelState.ARMED_AWAY
         if self._is_armed(CONF_ARMED_HOME_SOURCE):
             return AlarmControlPanelState.ARMED_HOME
@@ -856,6 +911,9 @@ class TelenotCoordinator(DataUpdateCoordinator[PanelState]):
         """Read the message list when the ready LEDs go out; clear it when they light up."""
         state = self.client.state
         if not (state.connected and state.complete) or self.paused:
+            return
+        if self._is_dark(state):  # blanked keypad (armed away), not "not ready"
+            self._cancel_read()
             return
         ready = self.ready
         if ready == self._ready:

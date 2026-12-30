@@ -52,7 +52,10 @@ class TelenotEntity(CoordinatorEntity[TelenotCoordinator]):
     @property
     def has_area_device(self) -> bool:
         """Whether this entity sits on its own indicator-area device."""
-        return any(":area_" in ident for _, ident in self._attr_device_info["identifiers"])
+        info = self._attr_device_info
+        # DeviceInfo is a dataclass on newer HA (item access deprecated), a dict before
+        identifiers = getattr(info, "identifiers", None) or info["identifiers"]
+        return any(":area_" in ident for _, ident in identifiers)
 
     @property
     def available(self) -> bool:

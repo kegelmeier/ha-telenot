@@ -167,6 +167,12 @@ shows, and that depends on how your installer programmed the panel. For *armed a
 - **Keypad display text**: only the current display content counts.
 - A specific **free LED 1–4**, **indicator area 1–32** or **switching function 1–16**.
 
+**Blanked keypad:** many panels switch the remote keypad dark while externally armed
+(every LED goes out, *Betrieb* included, and the display shows only date and time). A
+keypad that stays completely dark for 2 seconds therefore counts as *armed away*, whatever
+indicator is chosen (except *None*). Shorter all-dark moments are ignored, and the keypad
+message list is not read while the keypad is dark.
+
 The alarm panel's attributes show which indicator is in use. If the state looks wrong,
 watch the LED and display sensors while arming at a real keypad and pick the matching one.
 

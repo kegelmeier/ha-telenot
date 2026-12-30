@@ -338,3 +338,41 @@ async def test_message_list_only_when_disarmed(hass: HomeAssistant, fake_panel: 
         await coordinator.async_read_messages()
     assert fake_panel.received_keys == keys_before
     assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_blank_keypad_means_armed_away(
+    hass: HomeAssistant, fake_panel: FakePanel, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Panels that blank the keypad when externally armed still read as armed away."""
+    monkeypatch.setattr("custom_components.telenot_buildsec.coordinator.DARK_DELAY", 0.3)
+    fake_panel.blank_away = True
+    entry = await _setup(hass, fake_panel)
+    coordinator = entry.runtime_data
+
+    # a single all-dark frame (seen now and then on real panels) is not an arm
+    fake_panel.push(bytes([0xC0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+    await wait_for(lambda: not coordinator.client.state.operation.active)
+    fake_panel.push(fake_panel.led_block())
+    await wait_for(lambda: coordinator.client.state.operation.active)
+    await _real_sleep(0.5)
+    assert hass.states.get(PANEL).state == AlarmControlPanelState.DISARMED
+
+    await _call(hass, "alarm_arm_away")
+    await _state_is(hass, AlarmControlPanelState.ARMED_AWAY)
+    assert coordinator.arming_target is None
+    assert hass.states.get(EVENT_LOG).attributes["event_type"] == "armed_away"
+    keys_before = list(fake_panel.received_keys)
+    await _real_sleep(0.5)
+    assert fake_panel.received_keys == keys_before  # no message-list scrolling while dark
+
+    # still armed through a panel-side session drop
+    await fake_panel.drop_connection()
+    await wait_for(lambda: not coordinator.client.connected)
+    assert hass.states.get(PANEL).state == AlarmControlPanelState.ARMED_AWAY
+    await wait_for(lambda: coordinator.client.connected and coordinator.client.state.complete)
+    await _real_sleep(0.1)
+    assert hass.states.get(PANEL).state == AlarmControlPanelState.ARMED_AWAY
+
+    await _call(hass, "alarm_disarm")
+    await _state_is(hass, AlarmControlPanelState.DISARMED)
+    assert await hass.config_entries.async_unload(entry.entry_id)

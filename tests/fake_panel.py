@@ -66,6 +66,8 @@ class FakePanel:
         self.armed = "disarmed"
         self.switches = 0
         self.alarm = False
+        # blank the keypad (every LED out, plain date/time) while externally armed
+        self.blank_away = False
         self._entering: int | None = None
         # keypad message list (DOWN key): open detectors as (line 1, line 2)
         self.messages: list[tuple[str, str]] = []
@@ -98,6 +100,8 @@ class FakePanel:
         self._outbox.append(st70(b"\x99\x0f" + payload))
 
     def led_block(self) -> bytes:
+        if self.blank_away and self.armed == "armed_away" and not self.alarm:
+            return bytes([0xC0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
         free1 = {"armed_away": 2, "armed_home": 0}.get(self.armed, 0)
         free2 = 3 if self.armed == "armed_home" else 0
         b2 = 0x01 | (0x02 if self.alarm else 0) | (free1 << 4) | (free2 << 6)
@@ -106,6 +110,8 @@ class FakePanel:
         return bytes([0xC0, 0x00, b2, b3, 0b0000_0101, 0, 0b0000_0010, 0, 0, 0, 0, 0])
 
     def state_blocks(self) -> list[bytes]:
+        if self.blank_away and self.armed == "armed_away":
+            return [lcd_block("Mi 30.12.26", "16:14"), self.led_block()]
         text = {
             "disarmed": "  Unscharf",
             "armed_away": "  Extern scharf",
